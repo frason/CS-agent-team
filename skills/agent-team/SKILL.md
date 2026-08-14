@@ -31,14 +31,25 @@ low and paced so a long session never burns the rolling 5-hour limit all at once
   agent-todo     → queued, not yet claimed
   agent-doing    → dispatcher claimed it (in-flight)
   agent-review   → worker done; awaiting karen
-  agent-done     → karen passed; issue closed
+  agent-done     → karen passed; PR opened (closes automatically when it merges)
   agent-backlog  → sequenced task waiting on dependencies (created by lead)
   agent-triage   → user-entered issue awaiting lead triage (priority/timing)
   agent-question → lead needs client input; client answers by commenting
   agent-blocked  → exceeded max_worker_attempts; needs manual or lead intervention
   ```
+- **Workers commit their own work.** The dispatcher prepares an isolated branch
+  (`agent/issue-<n>-work`, fresh off `base_branch` for every attempt) before each worker
+  run and auto-commits+pushes whatever exists afterward as a safety net — so output is
+  never lost in a shared working tree and never lands on a branch a human happens to have
+  checked out.
+- **Issues close on merge, never on verification.** karen passing an issue opens a PR
+  (`Closes #<n>`) but does NOT close it — GitHub closes it for real only when the PR
+  merges to `base_branch`. **Never close an issue manually before its PR merges**:
+  `depends_on` promotion below only checks the GitHub issue `state`, so an early close
+  (manual or automatic) lets a downstream issue start against code that isn't merged yet.
 - **Backlog promotion**: the dispatcher checks `depends_on:` in every `agent-backlog` issue each
-  lead-window tick and relabels to `agent-todo` once all referenced issues are CLOSED.
+  lead-window tick and relabels to `agent-todo` once all referenced issues are CLOSED
+  (i.e. their PRs have actually merged).
 - **Client triage**: when you create a GitHub Issue directly, the dispatcher detects it
   (missing `<!-- agent-planned -->` marker) and triggers the lead immediately. For issues with
   a `### Priority` form field the lead sequences them right away; for plain-text issues the
@@ -70,7 +81,8 @@ cron ─10m─▶ dispatcher ─────────────────
                 │   archives lead-inbox/ items                         │
                 │                                                      │
          [all other ticks]                                             │
-                ├── agent-review exists? ── karen ──────────────────▶ PASSED → agent-done, close
+                ├── agent-review exists? ── karen ──────────────────▶ PASSED → agent-done, PR opened
+                │                                                      (closes on merge)
                 │                                                      FAILED → agent-todo, retry
                 └── agent-todo exists? ── worker ──────────────────▶ summary comment → agent-review
             logs/usage.jsonl (cost per run)
@@ -195,15 +207,15 @@ if a worker stalls).
 | `lead_max_turns` | Hard cap on agentic turns for lead runs (default `50`). |
 | `lead_paused` | `true` skips the lead pass without halting workers/karen. |
 | `lead_windows` | List of minute values when the lead runs (default `[0]` — top of every hour). E.g. `[0, 30]` runs at :00 and :30. |
-| `soft_budget_usd_per_5h` | Per-project self-throttle: skip ticks once trailing-5h spend hits this. `0` disables. |
+| `soft_budget_usd_per_5h` | Per-project self-throttle: skip ticks once trailing-5h spend hits this. Default `10`. `0` disables. A single lead+worker+karen pass can cost a few dollars on a capable model, so a cap much lower than this will throttle silently within one cycle. |
 | `max_worker_attempts` | How many times a worker may attempt an issue before it is moved to `agent-blocked`. Default `3`. |
-| `worker_escalation_model` | Model to use for a worker retry once `worker_escalation_after` prior attempts exist. Empty string (default) disables escalation. |
+| `worker_escalation_model` | Model to use for a worker retry once `worker_escalation_after` prior attempts exist. Default `sonnet` — a worker that hits max-turns on a cheap model tends to hit it again on retry without a stronger model. Empty string disables escalation. |
 | `worker_escalation_after` | Number of prior attempts (same cycle-detection count) before escalating to `worker_escalation_model`. Default `1`. |
 | `telemetry.show_rolling_budget_in_status` | `true` updates `state/STATUS.md` with a spend bar on every tick. |
 | `active_hours` | Only run between `start` and `end` (24-hour clock). |
 | `github.repo` | Required. GitHub repo as `owner/repo`. |
 | `github.base_branch` | The branch agents must never push to directly (default `main`). |
-| `github.work_branch` | Branch for committing verified work before opening PRs (default `agents/work`). |
+| `github.work_branch` | Legacy/manual-fallback branch name (default `agents/work`); the automatic flow now uses per-issue branches (`agent/issue-<n>-work`) and doesn't read this field. |
 | `github.project_number` | GitHub Projects v2 board number. Set by `setup-project.sh`. Lead adds new issues to this board automatically when set. |
 
 ## Token-saving choices baked in
@@ -248,14 +260,27 @@ if a worker stalls).
   real signal to check is `logs/activity.log` for the line `MAX-TURNS-EXHAUSTED:` — if it
   co-occurs with `cost=$0` or no real artifact/summary written, the run produced nothing
   useful and needs a manual retry or a smaller task. Don't assume a logged run succeeded
-  just because the dispatcher moved the issue forward.
+  just because the dispatcher moved the issue forward. The dispatcher does run a
+  safety-net `git add -A && git commit` for the worker's branch after every attempt
+  (clean finish, max-turns, or crash), so even a truncated run's real progress survives —
+  but that's a floor, not a substitute for the worker committing meaningful checkpoints
+  itself (see worker.md's git workflow section).
 - **A karen crash is not a FAILED verdict.** If karen crashes or exits without writing
   `state/verdict.txt` (e.g. a CLI/subscription outage — the same `$0`-cost signal used for
   worker outages), the issue stays in `agent-review` and karen retries next cycle. It does
   NOT bounce back to `agent-todo` — that would make the worker redo already-correct work
   and burn a `max_worker_attempts` retry for every karen infrastructure hiccup, unrelated
   to the actual code. Only a genuine FAILED verdict (karen ran successfully and found real
-  problems) sends the issue back to the worker.
+  problems) sends the issue back to the worker. If a crash also leaves stderr empty (this
+  has happened — 5 crashes in a row with no diagnosable cause, then a clean run with no
+  code changes in between), `logs/activity.log`'s `ERROR:` line now also includes a tail
+  of captured stdout so there's something to go on beyond `rc=1` without rerunning the
+  dispatcher in the foreground.
+- **Issues close on merge, not on verification.** karen passing an issue opens a PR
+  (`Closes #<n>`) but never closes the issue directly — see "How it works" above. Never
+  close an issue by hand before its PR merges; doing so lets `depends_on` promote a
+  downstream issue against code that isn't on `base_branch` yet. This is not hypothetical:
+  it's happened from a client closing issues manually right after opening their PRs.
 - **Don't run agents in parallel on one checkout.** The dispatcher itself is single-flight
   (the lock in `scripts/dispatcher.sh` guarantees one tick at a time) — this is not a risk
   from normal cron operation. It only bites if you bypass the dispatcher: e.g. hand-invoking
@@ -274,6 +299,11 @@ if a worker stalls).
   `soft_budget_usd_per_5h` or wait for the 5h window to roll over.
 - **Flag check.** If `dispatcher.log` shows an "unknown option" error, run `claude --help`
   and align the flags in `dispatcher.sh` with the installed version.
+- **Plugin updates don't auto-propagate to already-scaffolded projects.** `/plugin
+  marketplace update cs-agent-team` (or a fresh `git pull` of this repo) updates the
+  source, not projects that already copied `scripts/*`, `.claude/agents/*.md`, and
+  `schedule.json`'s defaults at setup time. Re-syncing a fix into an existing project is
+  a manual step: diff the updated files against what's deployed and re-copy what changed.
 
 To give karen an optional second-opinion model, register an MCP server for the project
 (`claude mcp add <name> ...` — see `claude mcp --help`), then add its tool name to

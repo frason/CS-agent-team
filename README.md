@@ -24,10 +24,15 @@ The principle throughout is **token frugality + steady pacing**: cheap models fo
 agent-todo     → queued, not yet claimed
 agent-doing    → dispatcher claimed it (prevents double-dispatch)
 agent-review   → worker done; awaiting karen
-agent-done     → karen passed; issue closed
+agent-done     → karen passed; PR opened — closes automatically when it merges, never manually
 agent-backlog  → waiting on dependencies (lead creates these for sequenced work)
 agent-question → lead needs client input; client answers by commenting on the issue
 ```
+
+Workers commit their own work to an isolated branch (`agent/issue-<n>-work`, prepared
+fresh off `base_branch` before every attempt) instead of leaving files uncommitted in a
+shared working tree. On karen PASS the dispatcher pushes that branch and opens a PR with
+`Closes #<n>` — the issue itself is never closed directly, only the merge closes it.
 
 ```
 drop file ─▶ lead-inbox/
@@ -40,7 +45,7 @@ cron ─ 10m ─▶ dispatcher
                   │   reads inbox + board, archives inbox             │
                   │                                                   ▼
            [other ticks]                                  labels carry all state
-                  ├── agent-review? ── karen ── PASSED → agent-done, close issue
+                  ├── agent-review? ── karen ── PASSED → agent-done, PR opened (closes on merge)
                   │                             FAILED → agent-todo, worker retries
                   └── agent-todo?  ── worker ── summary comment → agent-review
               logs/usage.jsonl  (cost per run)
@@ -129,12 +134,13 @@ The skill files live under `skills/agent-team/`. Run these from that folder:
 | `lead_max_turns` | Hard cap on agentic turns for lead (default `50`). |
 | `lead_paused` | `true` skips lead passes without halting workers or karen. |
 | `lead_windows` | Minutes at which the lead runs (default `[0]` — top of every hour). `[0, 30]` runs at :00 and :30. |
-| `soft_budget_usd_per_5h` | Self-throttle: skip ticks once trailing-5h spend hits this. `0` disables. |
+| `soft_budget_usd_per_5h` | Self-throttle: skip ticks once trailing-5h spend hits this. Default `10`. `0` disables. |
+| `worker_escalation_model` | Model for a worker retry after `worker_escalation_after` prior attempts. Default `sonnet`. Empty string disables. |
 | `telemetry.show_rolling_budget_in_status` | `true` writes a live 5h-spend meter to `state/STATUS.md` each tick (token-free). |
 | `active_hours` | Only run between `start` and `end` (24-hour clock). |
 | `github.repo` | Required. GitHub repo as `owner/repo`. |
 | `github.base_branch` | Branch agents must never push to directly (default `main`). |
-| `github.work_branch` | Branch for committing verified work before opening PRs (default `agents/work`). |
+| `github.work_branch` | Legacy/manual-fallback branch name; the automatic flow uses per-issue branches (`agent/issue-<n>-work`) instead. |
 
 ## Repo layout
 
@@ -177,6 +183,7 @@ CS-agent-team/
 - **Weekly cap.** Staggering paces the 5-hour window; if you approach your subscription's weekly ceiling, only smaller/fewer tasks help.
 - **Cheap models make mistakes.** That's why karen verifies and why you review before merging. Keep it on version-controlled, reversible work — never prod, secrets, or deploys.
 - **Headless permissions.** Background runs auto-deny prompts; `.claude/settings.json` pre-allows safe tools and runs in `acceptEdits`. Widen the allowlist for your project's commands if a worker stalls.
+- **Never close an issue manually before its PR merges.** karen passing an issue opens a PR (`Closes #<n>`) but never closes the issue directly — only the merge does. An early close (by hand or by any other code path) lets `depends_on` promote a downstream issue against code that isn't actually on `base_branch` yet.
 
 ## License
 
