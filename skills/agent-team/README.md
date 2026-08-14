@@ -34,7 +34,7 @@ drop goal ──▶ lead-inbox/     You ──▶ GitHub Issue (agent-todo)
                  │  run lead ─────────────────▶ creates/sequences GitHub Issues
                  │                            │
          [other ticks]                        │
-                 ├─ agent-review? ── karen ──▶ PASSED → agent-done, closed
+                 ├─ agent-review? ── karen ──▶ PASSED → agent-done, PR opened (closes on merge)
                  │                            FAILED → agent-todo, retry
                  └─ agent-todo? ─── worker ──▶ summary comment → agent-review
                                     (skips untriaged issues)
@@ -47,11 +47,19 @@ drop goal ──▶ lead-inbox/     You ──▶ GitHub Issue (agent-todo)
 | `agent-todo` | Queued. Worker will claim on the next eligible tick. |
 | `agent-doing` | Claimed by the dispatcher (prevents double-dispatch). |
 | `agent-review` | Worker done; karen will verify next. A karen crash or missing verdict retries karen in place here — it does NOT bounce back to `agent-todo` or touch the worker's attempt count; only a genuine FAILED verdict does that. |
-| `agent-done` | Karen passed; issue closed. |
-| `agent-backlog` | Sequenced task waiting on `depends_on:` issues to close. |
+| `agent-done` | Karen passed; PR opened. Closes automatically when the PR merges — never manually. |
+| `agent-backlog` | Sequenced task waiting on `depends_on:` issues to close (i.e. their PRs merged). |
 | `agent-triage` | User-submitted issue awaiting lead priority/timing questions. |
 | `agent-question` | Lead needs your input; answer by commenting on the issue. |
 | `agent-blocked` | Exceeded retry limit. Needs manual attention or lead decomposition. |
+
+**Workers commit their own work.** Before each worker run, the dispatcher checks out a
+fresh isolated branch off `base_branch` (`agent/issue-<n>-work`) and, afterward, auto-commits
+and pushes whatever exists as a safety net — so output is never lost in a shared working
+tree and never lands on a branch a human happens to have checked out. On karen PASS, the
+dispatcher pushes that branch and opens a PR with `Closes #<n>`; **the issue itself is never
+closed directly** — only the merge closes it, so `depends_on` can never promote a downstream
+issue against code that isn't on `base_branch` yet.
 
 ---
 
@@ -220,15 +228,15 @@ board (update `project_number` to the same value in each repo's `schedule.json`)
 | `lead_max_turns` | `50` | Hard cap on agentic turns for lead. |
 | `lead_paused` | `false` | Skip lead passes without halting workers/karen. |
 | `lead_windows` | `[0]` | Minute values when the lead runs (top of hour). `[0,30]` = every 30 min. |
-| `soft_budget_usd_per_5h` | `2` | Per-project self-throttle. `0` disables. |
+| `soft_budget_usd_per_5h` | `10` | Per-project self-throttle. `0` disables. A single lead+worker+karen pass can cost a few dollars, so a much lower cap throttles silently within one cycle. |
 | `telemetry.show_rolling_budget_in_status` | `true` | Updates `state/STATUS.md` with a spend bar. |
 | `active_hours.start/end` | `0/24` | 24h clock window for cron runs. |
 | `github.repo` | _(required)_ | `owner/repo` |
 | `github.base_branch` | `main` | Branch agents never push to directly. |
-| `github.work_branch` | `agents/work` | Branch for staging verified work before PRs. |
+| `github.work_branch` | `agents/work` | Legacy/manual-fallback branch name; the automatic flow uses per-issue branches (`agent/issue-<n>-work`) instead. |
 | `github.project_number` | _(optional)_ | Projects v2 board number. Set by `setup-project.sh`. |
 | `max_worker_attempts` | `3` | Max worker attempts before moving issue to `agent-blocked`. |
-| `worker_escalation_model` | `""` (disabled) | Model to use for a worker retry once `worker_escalation_after` prior attempts exist. Empty string disables escalation. |
+| `worker_escalation_model` | `"sonnet"` | Model to use for a worker retry once `worker_escalation_after` prior attempts exist. Empty string disables escalation. |
 | `worker_escalation_after` | `1` | Number of prior attempts (same cycle-detection count) before escalating to `worker_escalation_model`. |
 
 ---
@@ -260,14 +268,23 @@ board (update `project_number` to the same value in each repo's `schedule.json`)
   real signal to check is `logs/activity.log` for the line `MAX-TURNS-EXHAUSTED:` — if it
   co-occurs with `cost=$0` or no real artifact/summary written, the run produced nothing
   useful and needs a manual retry or a smaller task. Don't assume a logged run succeeded
-  just because the dispatcher moved the issue forward.
+  just because the dispatcher moved the issue forward. The dispatcher runs a safety-net
+  `git add -A && git commit` on the worker's branch after every attempt (clean finish,
+  max-turns, or crash), so truncated progress survives — but that's a floor, not a
+  substitute for the worker committing its own meaningful checkpoints.
 - **A karen crash is not a FAILED verdict.** If karen crashes or exits without writing
   `state/verdict.txt` (e.g. a CLI/subscription outage — the same `$0`-cost signal used for
   worker outages), the issue stays in `agent-review` and karen retries next cycle. It does
   NOT bounce back to `agent-todo` — that would make the worker redo already-correct work
   and burn a `max_worker_attempts` retry for every karen infrastructure hiccup, unrelated
   to the actual code. Only a genuine FAILED verdict (karen ran successfully and found real
-  problems) sends the issue back to the worker.
+  problems) sends the issue back to the worker. If a crash leaves stderr empty too,
+  `logs/activity.log`'s `ERROR:` line includes a tail of captured stdout so there's
+  something to diagnose beyond `rc=1` without rerunning the dispatcher in the foreground.
+- **Issues close on merge, never on verification.** karen passing an issue opens a PR
+  (`Closes #<n>`); it never closes the issue directly. Never close an issue by hand before
+  its PR merges — that lets `depends_on` promote a downstream issue against code that
+  isn't on `base_branch` yet. This has happened in practice, not just in theory.
 - **Don't run agents in parallel on one checkout.** The dispatcher itself is single-flight
   (the lock in `scripts/dispatcher.sh` guarantees one tick at a time) — this is not a risk
   from normal cron operation. It only bites if you bypass the dispatcher: e.g. hand-invoking
@@ -287,6 +304,10 @@ board (update `project_number` to the same value in each repo's `schedule.json`)
 - **Token expiry.** OAuth tokens expire. If all agents fail with `rc=1`, run
   `claude setup-token` and update `.env`. The global budget check will pause agents rather
   than loop on repeated failures (which is what caused the token-burn incident).
+- **Plugin updates don't auto-propagate to already-scaffolded projects.** Updating this
+  repo (or the plugin marketplace) updates the source, not projects that already copied
+  `scripts/*`, `.claude/agents/*.md`, and `schedule.json`'s defaults at setup time.
+  Re-syncing a fix into an existing project is a manual step.
 - **cron environment.** cron runs with a bare PATH. `.env` must set `PATH` and
   `CLAUDE_CODE_OAUTH_TOKEN`. Copy from `.env.example` and verify with
   `env -i bash -c '. .env; claude --version'`.
